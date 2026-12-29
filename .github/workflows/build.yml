@@ -38,6 +38,13 @@ jobs:
         with:
           gradle-version: '8.9'
 
+            - name: Verificar código fuente
+        run: |
+          echo "Buscando MainActivity.kt..."
+          find app -name MainActivity.kt -type f
+          echo "Comprobando código nuevo..."
+          grep -n "TOTAL CONTADO" app/src/main/java/com/cashcounter/app/MainActivity.kt
+
       - name: Generar APK
         run: gradle assembleDebug
 
