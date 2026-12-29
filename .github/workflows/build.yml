@@ -1,3 +1,4 @@
+
 name: Compilar APK Cash Counter
 
 on:
@@ -18,7 +19,6 @@ jobs:
           mkdir temp_project
           unzip -q "CashCounter_actualizado.zip" -d temp_project
 
-
           project_dir=$(find temp_project -mindepth 1 -maxdepth 1 -type d | head -n 1)
 
           if [ -n "$project_dir" ] && [ "$(find temp_project -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ]; then
@@ -38,7 +38,7 @@ jobs:
         with:
           gradle-version: '8.9'
 
-            - name: Verificar código fuente
+      - name: Verificar código fuente
         run: |
           echo "Buscando MainActivity.kt..."
           find app -name MainActivity.kt -type f
