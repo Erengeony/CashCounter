@@ -45,8 +45,8 @@ jobs:
           echo "Comprobando código nuevo..."
           grep -n "TOTAL CONTADO" app/src/main/java/com/cashcounter/app/MainActivity.kt
 
-      - name: Generar APK
-        run: gradle assembleDebug
+            - name: Generar APK desde cero
+        run: gradle clean assembleDebug
 
       - name: Guardar APK
         uses: actions/upload-artifact@v4
