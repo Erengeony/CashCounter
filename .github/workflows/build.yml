@@ -3,7 +3,7 @@ name: Compilar APK Cash Counter
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ principal ]
 
 jobs:
   build:
@@ -16,7 +16,7 @@ jobs:
       - name: Descomprimir proyecto
         run: |
           mkdir temp_project
-          unzip -q "CashCounter_AdMob_Configured (1).zip" -d temp_project
+          unzip -q "CashCounter_actualizado.zip" -d temp_project
 
 
           project_dir=$(find temp_project -mindepth 1 -maxdepth 1 -type d | head -n 1)
