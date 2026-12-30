@@ -1,4 +1,3 @@
-
 name: Compilar APK Cash Counter
 
 on:
@@ -14,19 +13,6 @@ jobs:
       - name: Descargar repositorio
         uses: actions/checkout@v4
 
-      - name: Descomprimir proyecto
-        run: |
-          mkdir temp_project
-          unzip -q "CashCounter_actualizado.zip" -d temp_project
-
-          project_dir=$(find temp_project -mindepth 1 -maxdepth 1 -type d | head -n 1)
-
-          if [ -n "$project_dir" ] && [ "$(find temp_project -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ]; then
-            cp -a "$project_dir/." .
-          else
-            cp -a temp_project/. .
-          fi
-
       - name: Configurar Java 17
         uses: actions/setup-java@v4
         with:
@@ -37,11 +23,6 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-
-      - name: Verificar código fuente
-        run: |
-          echo "Buscando MainActivity.kt..."
-          find app -name MainActivity.kt -type f
 
       - name: Generar APK desde cero
         run: gradle clean assembleDebug
