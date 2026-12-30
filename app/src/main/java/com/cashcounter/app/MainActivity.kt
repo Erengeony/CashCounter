@@ -216,7 +216,401 @@ class MainActivity : ComponentActivity() {
         setContent { CashCounterApp() }
     }
 }
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CashCounterApp() {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("cash_counter_settings", Context.MODE_PRIVATE) }
+    var language by remember { mutableStateOf(prefs.getString("language", "es") ?: "es") }
+    var themeChoice by remember { mutableStateOf(prefs.getString("theme", "system") ?: "system") }
+    var currencyCode by remember { mutableStateOf(prefs.getString("currency", "USD") ?: "USD") }
+    var accentHex by remember { mutableStateOf(prefs.getString("accent", "#176B5B") ?: "#176B5B") }
+    var dynamicColor by remember { mutableStateOf(prefs.getBoolean("dynamic_color", false)) }
+    var configured by remember { mutableStateOf(prefs.getBoolean("currency_configured", false)) }
+    val tutorialSeenState = remember { mutableStateOf(prefs.getBoolean("tutorial_seen", false)) }
+    var showTutorial by remember { mutableStateOf(!tutorialSeenState.value) }
+    var tab by remember { mutableIntStateOf(0) }
+    var previousTab by remember { mutableIntStateOf(0) }
+    var showCurrencyDialog by remember { mutableStateOf(!configured) }
+    var pendingCode by remember { mutableStateOf(currencyCode) }
+    var confirmCurrencyChange by remember { mutableStateOf(false) }
 
+    val historyList = remember { mutableStateListOf<HistoryRecord>().apply { addAll(loadHistory(prefs)) } }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+
+    val denominations = remember(currencyCode) { presets(currencyCode) }
+    val counts = remember(currencyCode, denominations) {
+        mutableStateMapOf<Int, Int>().apply {
+            denominations.forEach { d ->
+                put(d.cents, prefs.getInt("count_${currencyCode}_${d.cents}", 0))
+            }
+        }
+    }
+
+    LaunchedEffect(counts.toMap(), currencyCode) {
+        val editor = prefs.edit()
+        denominations.forEach { d ->
+            editor.putInt("count_${currencyCode}_${d.cents}", counts[d.cents] ?: 0)
+        }
+        editor.apply()
+    }
+
+    val total = denominations.sumOf { it.cents * (counts[it.cents] ?: 0) }
+    val bills = denominations.filter { it.kind == "bill" }.sumOf { it.cents * (counts[it.cents] ?: 0) }
+    val coins = total - bills
+
+    BackHandler(enabled = tab == 2 || tab == 3) { tab = previousTab }
+
+    val dark = when (themeChoice) {
+        "dark" -> true
+        "light" -> false
+        else -> isSystemInDarkTheme()
+    }
+    val accent = remember(accentHex) {
+        runCatching { Color(android.graphics.Color.parseColor(accentHex)) }.getOrDefault(Color(0xFF176B5B))
+    }
+    val scheme = if (dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        if (dark) dynamicDarkColorScheme(context).copy(
+            background = Color.Black,
+            surface = Color.Black,
+            surfaceContainer = Color(0xFF121212),
+            surfaceContainerLow = Color.Black,
+            surfaceContainerHigh = Color(0xFF1A1A1A),
+            surfaceVariant = Color(0xFF161616)
+        ) else dynamicLightColorScheme(context).copy(
+            background = Color(0xFFFAFAFA),
+            surface = Color(0xFFFAFAFA)
+        )
+    } else if (dark) {
+        darkColorScheme(
+            primary = accent,
+            onPrimary = Color.White,
+            primaryContainer = accent.copy(alpha = 0.26f),
+            onPrimaryContainer = Color.White,
+            secondary = accent.copy(alpha = .85f),
+            secondaryContainer = accent.copy(alpha = 0.24f),
+            onSecondaryContainer = Color.White,
+            tertiary = accent.copy(alpha = .65f),
+            background = Color.Black,
+            surface = Color.Black,
+            surfaceContainer = Color(0xFF121212),
+            surfaceContainerLow = Color.Black,
+            surfaceContainerHigh = Color(0xFF1A1A1A),
+            surfaceVariant = Color(0xFF161616),
+            outlineVariant = Color(0xFF282828),
+            onSurface = Color.White,
+            onBackground = Color.White
+        )
+    } else {
+        lightColorScheme(
+            primary = accent,
+            onPrimary = Color.White,
+            primaryContainer = accent.copy(alpha = 0.14f),
+            onPrimaryContainer = accent,
+            secondary = accent.copy(alpha = .80f),
+            secondaryContainer = accent.copy(alpha = 0.16f),
+            onSecondaryContainer = accent,
+            tertiary = accent.copy(alpha = .60f),
+            background = Color(0xFFFDFDFD),
+            surface = Color(0xFFFDFDFD),
+            surfaceContainer = Color(0xFFF3F5F4),
+            surfaceContainerLow = Color.White,
+            surfaceContainerHigh = Color(0xFFECEFEE),
+            surfaceVariant = Color(0xFFEFF2F1),
+            outlineVariant = Color(0xFFDADEDD),
+            onSurface = Color(0xFF151716)
+        )
+    }
+
+    MaterialTheme(colorScheme = scheme) {
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            topBar = {
+                if (tab == 0 || tab == 1) TopAppBar(
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Column {
+                                Text("Cash Counter", fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                                Text(
+                                    tr(language, "Control de efectivo", "Cash management", "现金管理", "नकद प्रबंधन", "Gestion des espèces", "নগদ ব্যবস্থাপনা", "Gestão de dinheiro", "Gestão de dinheiro"),
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Surface(
+                                onClick = { pendingCode = currencyCode; showCurrencyDialog = true },
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.secondaryContainer
+                            ) {
+                                Text(
+                                    currencyCode,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = { previousTab = tab; tab = 3 }) {
+                            BadgedBox(
+                                badge = {
+                                    if (historyList.isNotEmpty()) Badge {
+                                        Text(historyList.size.coerceAtMost(99).toString(), fontSize = 9.sp)
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    Icons.Default.History,
+                                    contentDescription = tr(language, "Historial", "History", "历史记录", "इतिहास", "Historique", "ইতিহাস", "Histórico", "Histórico")
+                                )
+                            }
+                        }
+                        IconButton(onClick = { previousTab = tab; tab = 2 }) {
+                            Icon(
+                                Icons.Default.Settings,
+                                contentDescription = tr(language, "Configuración", "Settings", "设置", "सेटिंग्स", "Paramètres", "সেটিংস", "Configurações", "Definições")
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
+                )
+            },
+            bottomBar = {
+                if (tab == 0 || tab == 1) Column(Modifier.background(MaterialTheme.colorScheme.background)) {
+                    NavigationBar(
+                        containerColor = if (dark) Color(0xFF0A0A0A) else MaterialTheme.colorScheme.surfaceContainer,
+                        tonalElevation = 2.dp,
+                        modifier = Modifier.height(64.dp)
+                    ) {
+                        NavigationBarItem(
+                            selected = tab == 0,
+                            onClick = { tab = 0 },
+                            icon = { Icon(Icons.Default.Payments, contentDescription = null) },
+                            label = {
+                                Text(
+                                    tr(language, "Contar", "Count", "计数", "गिनें", "Compter", "গণনা", "Contar", "Contar"),
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.sp
+                                )
+                            },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                selectedTextColor = MaterialTheme.colorScheme.primary,
+                                indicatorColor = MaterialTheme.colorScheme.secondaryContainer
+                            )
+                        )
+                        NavigationBarItem(
+                            selected = tab == 1,
+                            onClick = { tab = 1 },
+                            icon = { Icon(Icons.Default.Calculate, contentDescription = null) },
+                            label = {
+                                Text(
+                                                                      tr(language, "Cambio", "Change", "找零", "बदलाव", "Monnaie", "খুচরা", "Troco", "Troco"),
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.sp
+                                )
+                            },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                selectedTextColor = MaterialTheme.colorScheme.primary,
+                                indicatorColor = MaterialTheme.colorScheme.secondaryContainer
+                            )
+                        )
+                    }
+                    CashCounterBannerAd(compact = true)
+                }
+            }
+        ) { padding ->
+            when (tab) {
+                0 -> CountScreen(
+                    Modifier.padding(padding),
+                    denominations,
+                    counts,
+                    total,
+                    bills,
+                    coins,
+                    language,
+                    currencyCode,
+                    dark,
+                    onSaveRecord = { rec ->
+                        historyList.add(0, rec)
+                        saveHistory(prefs, historyList)
+                        scope.launch {
+                            snackbarHostState.showSnackbar(
+                                tr(language, "Conteo guardado en historial", "Count saved to history", "计数已保存", "गिनती सहेजी गई", "Comptage enregistré", "গণনা সংরক্ষিত", "Contagem salva no histórico", "Contagem guardada no histórico")
+                            )
+                        }
+                    }
+                )
+                1 -> ChangeScreen(
+                    Modifier.padding(padding),
+                    denominations,
+                    language,
+                    currencyCode,
+                    accent,
+                    dark,
+                    onSaveRecord = { rec ->
+                        historyList.add(0, rec)
+                        saveHistory(prefs, historyList)
+                        scope.launch {
+                            snackbarHostState.showSnackbar(
+                                tr(language, "Venta guardada en historial", "Sale saved to history", "销售已保存", "बिक्री सहेजी गई", "Vente enregistrée", "বিক্রয় সংরক্ষিত", "Venda salva no histórico", "Venda guardada no histórico")
+                            )
+                        }
+                    }
+                )
+                2 -> SettingsScreen(
+                    Modifier.fillMaxSize(),
+                    language,
+                    themeChoice,
+                    currencyCode,
+                    accentHex,
+                    dynamicColor,
+                    onBack = { tab = previousTab },
+                    onLanguage = { language = it; prefs.edit().putString("language", it).apply() },
+                    onTheme = { themeChoice = it; prefs.edit().putString("theme", it).apply() },
+                    onAccent = { accentHex = it; prefs.edit().putString("accent", it).apply() },
+                    onDynamic = { dynamicColor = it; prefs.edit().putBoolean("dynamic_color", it).apply() },
+                    onEditCurrency = { pendingCode = currencyCode; showCurrencyDialog = true },
+                    onTutorial = { showTutorial = true }
+                )
+                else -> HistoryScreen(
+                    Modifier.fillMaxSize(),
+                    historyList,
+                    language,
+                    onBack = { tab = previousTab },
+                    onDelete = { rec ->
+                        historyList.remove(rec)
+                        saveHistory(prefs, historyList)
+                    },
+                    onClearAll = {
+                        historyList.clear()
+                        saveHistory(prefs, historyList)
+                    }
+                )
+            }
+        }
+
+        if (showCurrencyDialog) CurrencyDialog(
+            pendingCode,
+            { pendingCode = it },
+            language,
+            firstRun = !configured,
+            onDismiss = { if (configured) showCurrencyDialog = false },
+            onConfirm = {
+                if (configured && total > 0 && pendingCode != currencyCode) {
+                    confirmCurrencyChange = true
+                } else {
+                    currencyCode = pendingCode
+                    counts.clear()
+                    prefs.edit().putString("currency", currencyCode).putBoolean("currency_configured", true).apply()
+                    configured = true
+                    showCurrencyDialog = false
+                }
+            }
+        )
+
+        if (confirmCurrencyChange) AlertDialog(
+            onDismissRequest = { confirmCurrencyChange = false },
+            title = {
+                Text(tr(language, "Hay un conteo en curso", "A count is in progress", "计数正在进行", "गिनती जारी है", "Un comptage est en cours", "গণনা চলছে", "Há uma contagem em andamento", "Está a decorrer uma contagem"))
+            },
+            text = {
+                Text(tr(language, "Para cambiar de moneda debes borrar el conteo actual.", "To change currency, the current count must be cleared.", "更改货币前必须清除当前计数。", "मुद्रा बदलने के लिए वर्तमान गणना साफ़ करनी होगी।", "Pour changer de devise, le comptage actuel doit être effacé.", "মুদ্রা পরিবর্তন করতে বর্তমান গণনা মুছতে হবে।", "Para mudar a moeda, é necessário limpar a contagem atual.", "Para mudar a moeda, é necessário limpar a contagem atual."))
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val editor = prefs.edit()
+                    denominations.forEach { editor.remove("count_${currencyCode}_${it.cents}") }
+                    editor.apply()
+                    counts.clear()
+                    currencyCode = pendingCode
+                    prefs.edit().putString("currency", currencyCode).putBoolean("currency_configured", true).apply()
+                    configured = true
+                    confirmCurrencyChange = false
+                    showCurrencyDialog = false
+                }) {
+                    Text(tr(language, "Borrar conteo y continuar", "Clear count and continue", "清除并继续", "गणना मिटाएँ और जारी रखें", "Effacer et continuer", "মুছুন এবং চালিয়ে যান", "Limpar e continuar", "Limpar e continuar"))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmCurrencyChange = false; showCurrencyDialog = false }) {
+                    Text(tr(language, "Cancelar", "Cancel", "取消", "रद्द करें", "Annuler", "বাতিল", "Cancelar", "Cancelar"))
+                }
+            }
+        )
+
+        if (showTutorial) TutorialDialog(language, onClose = {
+            showTutorial = false
+            if (!tutorialSeenState.value) {
+                tutorialSeenState.value = true
+                prefs.edit().putBoolean("tutorial_seen", true).apply()
+            }
+        })
+    }
+}
+
+private fun tr(
+    lang: String,
+    es: String,
+    en: String,
+    zh: String,
+    hi: String,
+    fr: String,
+    bn: String,
+    ptBr: String,
+    ptPt: String
+): String = when (lang) {
+    "zh" -> zh
+    "hi" -> hi
+    "fr" -> fr
+    "bn" -> bn
+    "pt-BR" -> ptBr
+    "pt-PT" -> ptPt
+    "en" -> en
+    else -> es
+}
+
+@Composable
+private fun CashCounterBannerAd(compact: Boolean = false) {
+    val context = LocalContext.current
+    val isPreview = LocalInspectionMode.current
+    val activity = remember(context) { context.findActivity() }
+    val adView = remember { AdView(context) }
+    val widthDp = (context.resources.displayMetrics.widthPixels / context.resources.displayMetrics.density).toInt().coerceAtLeast(320)
+    val adSize = remember(widthDp, activity) {
+        activity?.let { AdSize.getLargeAnchoredAdaptiveBannerAdSize(it, widthDp) }
+    }
+    LaunchedEffect(adSize, isPreview) {
+        if (!isPreview && adSize != null) {
+            val id = if (BuildConfig.DEBUG) "ca-app-pub-3940256099942544/9214589741" else BuildConfig.ADMOB_BANNER_ID
+            val request = BannerAdRequest.Builder(id, adSize).build()
+            val callback = object : AdLoadCallback<BannerAd> {
+                override fun onAdLoaded(ad: BannerAd) {
+                    Log.d("CashCounterAds", "Banner cargado")
+                }
+                override fun onAdFailedToLoad(adError: LoadAdError) {
+                    Log.w("CashCounterAds", "Error de banner: $adError")
+                }
+            }
+            adView.loadAd(request, callback)
+        }
+    }
+    DisposableEffect(adView) { onDispose { adView.destroy() } }
+    if (!isPreview && adSize != null) {
+        AndroidView(
+            factory = { adView },
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = if (compact) 52.dp else 90.dp)
+        )
+    }
+}
+  
 private fun buildCountSummary(
     denoms: List<Denom>,
     counts: Map<Int, Int>,
