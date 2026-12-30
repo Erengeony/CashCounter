@@ -10,7 +10,6 @@ import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.keyframes
 import androidx.compose.foundation.BorderStroke
@@ -19,14 +18,20 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.BookmarkAdd
+import androidx.compose.material.icons.filled.Calculate
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
@@ -62,12 +67,27 @@ import com.google.android.libraries.ads.mobile.sdk.initialization.Initialization
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import java.text.NumberFormat
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
 private data class Denom(val cents: Int, val label: String, val kind: String)
 private data class CurrencyOption(val code: String, val name: String, val symbol: String)
+private data class HistoryRecord(
+    val id: Long,
+    val type: String, // "sale" o "count"
+    val timestamp: String,
+    val currency: String,
+    val mainAmount: Int,
+    val secondaryAmount: Int,
+    val tertiaryAmount: Int,
+    val itemsCount: Int,
+    val summaryText: String
+)
 
 private val zeroDecimalCurrencies = setOf("COP", "CLP", "JPY")
 
@@ -136,6 +156,49 @@ private fun money(cents: Int, code: String, language: String = "es"): String {
     return "${opt?.symbol ?: code} $amount"
 }
 
+private fun loadHistory(prefs: android.content.SharedPreferences): List<HistoryRecord> {
+    val raw = prefs.getString("history_json", "[]") ?: "[]"
+    return runCatching {
+        val arr = JSONArray(raw)
+        List(arr.length()) { i ->
+            val obj = arr.getJSONObject(i)
+            HistoryRecord(
+                id = obj.optLong("id", i.toLong()),
+                type = obj.optString("type", "sale"),
+                timestamp = obj.optString("timestamp", ""),
+                currency = obj.optString("currency", "USD"),
+                mainAmount = obj.optInt("mainAmount", 0),
+                secondaryAmount = obj.optInt("secondaryAmount", 0),
+                tertiaryAmount = obj.optInt("tertiaryAmount", 0),
+                itemsCount = obj.optInt("itemsCount", 0),
+                summaryText = obj.optString("summaryText", "")
+            )
+        }
+    }.getOrDefault(emptyList())
+}
+
+private fun saveHistory(prefs: android.content.SharedPreferences, list: List<HistoryRecord>) {
+    val arr = JSONArray()
+    list.take(60).forEach { r ->
+        arr.put(JSONObject().apply {
+            put("id", r.id)
+            put("type", r.type)
+            put("timestamp", r.timestamp)
+            put("currency", r.currency)
+            put("mainAmount", r.mainAmount)
+            put("secondaryAmount", r.secondaryAmount)
+            put("tertiaryAmount", r.tertiaryAmount)
+            put("itemsCount", r.itemsCount)
+            put("summaryText", r.summaryText)
+        })
+    }
+    prefs.edit().putString("history_json", arr.toString()).apply()
+}
+
+private fun nowTimestamp(): String {
+    return SimpleDateFormat("dd/MM/yyyy · HH:mm", Locale.getDefault()).format(Date())
+}
+
 private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
@@ -154,331 +217,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun CashCounterApp() {
-    val context = LocalContext.current
-    val prefs = remember { context.getSharedPreferences("cash_counter_settings", Context.MODE_PRIVATE) }
-    var language by remember { mutableStateOf(prefs.getString("language", "es") ?: "es") }
-    var themeChoice by remember { mutableStateOf(prefs.getString("theme", "system") ?: "system") }
-    var currencyCode by remember { mutableStateOf(prefs.getString("currency", "USD") ?: "USD") }
-    var accentHex by remember { mutableStateOf(prefs.getString("accent", "#176B5B") ?: "#176B5B") }
-    var dynamicColor by remember { mutableStateOf(prefs.getBoolean("dynamic_color", false)) }
-    var configured by remember { mutableStateOf(prefs.getBoolean("currency_configured", false)) }
-    val tutorialSeenState = remember { mutableStateOf(prefs.getBoolean("tutorial_seen", false)) }
-    var showTutorial by remember { mutableStateOf(!tutorialSeenState.value) }
-    var tab by remember { mutableIntStateOf(0) }
-    var previousTab by remember { mutableIntStateOf(0) }
-    var showCurrencyDialog by remember { mutableStateOf(!configured) }
-    var pendingCode by remember { mutableStateOf(currencyCode) }
-    var confirmCurrencyChange by remember { mutableStateOf(false) }
-
-    val denominations = remember(currencyCode) { presets(currencyCode) }
-    val counts = remember(currencyCode, denominations) {
-        mutableStateMapOf<Int, Int>().apply {
-            denominations.forEach { d ->
-                put(d.cents, prefs.getInt("count_${currencyCode}_${d.cents}", 0))
-            }
-        }
-    }
-
-    LaunchedEffect(counts.toMap(), currencyCode) {
-        val editor = prefs.edit()
-        denominations.forEach { d ->
-            editor.putInt("count_${currencyCode}_${d.cents}", counts[d.cents] ?: 0)
-        }
-        editor.apply()
-    }
-
-    val total = denominations.sumOf { it.cents * (counts[it.cents] ?: 0) }
-    val bills = denominations.filter { it.kind == "bill" }.sumOf { it.cents * (counts[it.cents] ?: 0) }
-    val coins = total - bills
-
-    BackHandler(enabled = tab == 2) { tab = previousTab }
-
-    val dark = when (themeChoice) {
-        "dark" -> true
-        "light" -> false
-        else -> isSystemInDarkTheme()
-    }
-    val accent = remember(accentHex) {
-        runCatching { Color(android.graphics.Color.parseColor(accentHex)) }.getOrDefault(Color(0xFF176B5B))
-    }
-        val scheme = if (dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        if (dark) dynamicDarkColorScheme(context).copy(
-            background = Color.Black,
-            surface = Color.Black,
-            surfaceContainer = Color(0xFF0E0E0E),
-            surfaceContainerLow = Color.Black,
-            surfaceVariant = Color(0xFF141414)
-        ) else dynamicLightColorScheme(context).copy(
-            background = Color.White,
-            surface = Color.White
-        )
-    } else if (dark) {
-        darkColorScheme(
-            primary = accent,
-            onPrimary = Color.White,
-            secondary = accent.copy(alpha = .78f),
-            tertiary = accent.copy(alpha = .58f),
-            background = Color.Black,
-            surface = Color.Black,
-            surfaceContainer = Color(0xFF0E0E0E),
-            surfaceContainerLow = Color.Black,
-            surfaceVariant = Color(0xFF141414),
-            outlineVariant = Color(0xFF242424),
-            onSurface = Color.White,
-            onBackground = Color.White
-        )
-    } else {
-        lightColorScheme(
-            primary = accent,
-            secondary = accent.copy(alpha = .78f),
-            tertiary = accent.copy(alpha = .58f),
-            onPrimary = Color.White,
-            background = Color.White,
-            surface = Color.White,
-            surfaceContainer = Color(0xFFF6F7F7),
-            surfaceContainerLow = Color.White,
-            surfaceVariant = Color(0xFFF1F3F2),
-            outlineVariant = Color(0xFFE0E3E2),
-            onSurface = Color(0xFF171717)
-        )
-    }
-
-    MaterialTheme(colorScheme = scheme) {
-        Scaffold(
-            containerColor = MaterialTheme.colorScheme.background,
-            topBar = {
-                if (tab != 2) TopAppBar(
-                    title = {
-                        Column {
-                            Text("Cash Counter", fontWeight = FontWeight.Bold, fontSize = 21.sp)
-                            Text(
-                                tr(language, "Control de efectivo", "Cash management", "现金管理", "नकद प्रबंधन", "Gestion des espèces", "নগদ ব্যবস্থাপনা", "Gestão de dinheiro", "Gestão de dinheiro"),
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    },
-                    actions = {
-                        IconButton(onClick = { previousTab = tab; tab = 2 }) {
-                            Icon(
-                                Icons.Default.Settings,
-                                contentDescription = tr(language, "Configuración", "Settings", "设置", "सेटिंग्स", "Paramètres", "সেটিংস", "Configurações", "Definições")
-                            )
-                        }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
-                )
-            },
-            bottomBar = {
-                if (tab != 2) Column(Modifier.background(MaterialTheme.colorScheme.background)) {
-                    HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(42.dp)
-                            .background(MaterialTheme.colorScheme.background),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        listOf(
-                            tr(language, "Contar", "Count", "计数", "गिनें", "Compter", "গণনা", "Contar", "Contar") to 0,
-                            tr(language, "Cambio", "Change", "找零", "बदलाव", "Monnaie", "খুচরা", "Troco", "Troco") to 1
-                        ).forEach { (label, destination) ->
-                            val selected = tab == destination
-                            val tabBg by animateColorAsState(
-                                if (selected) accent.copy(alpha = .18f) else Color.Transparent,
-                                label = "tabBg"
-                            )
-                            Column(
-                                Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight()
-                                    .padding(horizontal = 16.dp, vertical = 3.dp)
-                                    .background(tabBg, RoundedCornerShape(9.dp))
-                                    .clickable { tab = destination },
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center
-                            ) {
-                                Text(
-                                    label,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Box(
-                                    Modifier
-                                        .fillMaxWidth(.40f)
-                                        .height(2.5.dp)
-                                        .background(
-                                            if (selected) Color(0xFFE53935) else Color.Transparent,
-                                            RoundedCornerShape(3.dp)
-                                        )
-                                )
-                            }
-                        }
-                    }
-                    CashCounterBannerAd(compact = true)
-                }
-            }
-        ) { padding ->
-            when (tab) {
-                0 -> CountScreen(
-                    Modifier.padding(padding),
-                    denominations,
-                    counts,
-                    total,
-                    bills,
-                    coins,
-                    language,
-                    currencyCode,
-                    dark
-                )
-                1 -> ChangeScreen(
-                    Modifier.padding(padding),
-                    denominations,
-                    language,
-                    currencyCode,
-                    accent,
-                    dark
-                )
-                else -> SettingsScreen(
-                    Modifier.fillMaxSize(),
-                    language,
-                    themeChoice,
-                    currencyCode,
-                    accentHex,
-                    dynamicColor,
-                    onBack = { tab = previousTab },
-                    onLanguage = { language = it; prefs.edit().putString("language", it).apply() },
-                    onTheme = { themeChoice = it; prefs.edit().putString("theme", it).apply() },
-                    onAccent = { accentHex = it; prefs.edit().putString("accent", it).apply() },
-                    onDynamic = { dynamicColor = it; prefs.edit().putBoolean("dynamic_color", it).apply() },
-                    onEditCurrency = { pendingCode = currencyCode; showCurrencyDialog = true },
-                    onTutorial = { showTutorial = true }
-                )
-            }
-        }
-
-        if (showCurrencyDialog) CurrencyDialog(
-            pendingCode,
-            { pendingCode = it },
-            language,
-            firstRun = !configured,
-            onDismiss = { if (configured) showCurrencyDialog = false },
-            onConfirm = {
-                if (configured && total > 0 && pendingCode != currencyCode) {
-                    confirmCurrencyChange = true
-                } else {
-                    currencyCode = pendingCode
-                    counts.clear()
-                    prefs.edit().putString("currency", currencyCode).putBoolean("currency_configured", true).apply()
-                    configured = true
-                    showCurrencyDialog = false
-                }
-            }
-        )
-
-        if (confirmCurrencyChange) AlertDialog(
-            onDismissRequest = { confirmCurrencyChange = false },
-            title = {
-                Text(tr(language, "Hay un conteo en curso", "A count is in progress", "计数正在进行", "गिनती जारी है", "Un comptage est en cours", "গণনা চলছে", "Há uma contagem em andamento", "Está a decorrer uma contagem"))
-            },
-            text = {
-                Text(tr(language, "Para cambiar de moneda debes borrar el conteo actual.", "To change currency, the current count must be cleared.", "更改货币前必须清除当前计数。", "मुद्रा बदलने के लिए वर्तमान गणना साफ़ करनी होगी।", "Pour changer de devise, le comptage actuel doit être effacé.", "মুদ্রা পরিবর্তন করতে বর্তমান গণনা মুছতে হবে।", "Para mudar a moeda, é necessário limpar a contagem atual.", "Para mudar a moeda, é necessário limpar a contagem atual."))
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val editor = prefs.edit()
-                    denominations.forEach { editor.remove("count_${currencyCode}_${it.cents}") }
-                    editor.apply()
-                    counts.clear()
-                    currencyCode = pendingCode
-                    prefs.edit().putString("currency", currencyCode).putBoolean("currency_configured", true).apply()
-                    configured = true
-                    confirmCurrencyChange = false
-                    showCurrencyDialog = false
-                }) {
-                    Text(tr(language, "Borrar conteo y continuar", "Clear count and continue", "清除并继续", "गणना मिटाएँ और जारी रखें", "Effacer et continuer", "মুছুন এবং চালিয়ে যান", "Limpar e continuar", "Limpar e continuar"))
-                }
-            },
-            dismissButton = {
-                              TextButton(onClick = { confirmCurrencyChange = false; showCurrencyDialog = false }) {
-                    Text(tr(language, "Cancelar", "Cancel", "取消", "रद्द करें", "Annuler", "বাতিল", "Cancelar", "Cancelar"))
-                }
-            }
-        )
-
-        if (showTutorial) TutorialDialog(language, onClose = {
-            showTutorial = false
-            if (!tutorialSeenState.value) {
-                tutorialSeenState.value = true
-                prefs.edit().putBoolean("tutorial_seen", true).apply()
-            }
-        })
-    }
-}
-
-private fun tr(
-    lang: String,
-    es: String,
-    en: String,
-    zh: String,
-    hi: String,
-    fr: String,
-    bn: String,
-    ptBr: String,
-    ptPt: String
-): String = when (lang) {
-    "zh" -> zh
-    "hi" -> hi
-    "fr" -> fr
-    "bn" -> bn
-    "pt-BR" -> ptBr
-    "pt-PT" -> ptPt
-    "en" -> en
-    else -> es
-}
-
-@Composable
-private fun CashCounterBannerAd(compact: Boolean = false) {
-    val context = LocalContext.current
-    val isPreview = LocalInspectionMode.current
-    val activity = remember(context) { context.findActivity() }
-    val adView = remember { AdView(context) }
-    val widthDp = (context.resources.displayMetrics.widthPixels / context.resources.displayMetrics.density).toInt().coerceAtLeast(320)
-    val adSize = remember(widthDp, activity) {
-        activity?.let { AdSize.getLargeAnchoredAdaptiveBannerAdSize(it, widthDp) }
-    }
-    LaunchedEffect(adSize, isPreview) {
-        if (!isPreview && adSize != null) {
-            val id = if (BuildConfig.DEBUG) "ca-app-pub-3940256099942544/9214589741" else BuildConfig.ADMOB_BANNER_ID
-            val request = BannerAdRequest.Builder(id, adSize).build()
-            val callback = object : AdLoadCallback<BannerAd> {
-                override fun onAdLoaded(ad: BannerAd) {
-                    Log.d("CashCounterAds", "Banner cargado")
-                }
-                override fun onAdFailedToLoad(adError: LoadAdError) {
-                    Log.w("CashCounterAds", "Error de banner: $adError")
-                }
-            }
-            adView.loadAd(request, callback)
-        }
-    }
-    DisposableEffect(adView) { onDispose { adView.destroy() } }
-    if (!isPreview && adSize != null) {
-        AndroidView(
-            factory = { adView },
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = if (compact) 52.dp else 90.dp)
-        )
-    }
-}
-
-private fun buildShareSummary(
+private fun buildCountSummary(
     denoms: List<Denom>,
     counts: Map<Int, Int>,
     total: Int,
@@ -487,14 +226,14 @@ private fun buildShareSummary(
     language: String,
     code: String
 ): String {
-    val title = "Cash Counter ($code)"
+    val title = "Cash Counter · " + tr(language, "Conteo", "Count", "计数", "गिनती", "Comptage", "গণনা", "Contagem", "Contagem") + " ($code)"
     val totalLabel = tr(language, "Total contado", "Total counted", "已计总额", "कुल गिनती", "Total compté", "মোট গণনা", "Total contado", "Total contado")
     val billsLabel = tr(language, "Billetes", "Bills", "纸币", "नोट", "Billets", "নোট", "Notas", "Notas")
     val coinsLabel = tr(language, "Monedas", "Coins", "硬币", "सिक्के", "Pièces", "কয়েন", "Moedas", "Moedas")
     val itemsLabel = tr(language, "Piezas", "Items", "张数", "वस्तुएँ", "Articles", "টি", "Unidades", "Unidades")
     val totalItems = denoms.sumOf { counts[it.cents] ?: 0 }
 
-    val lines = buildString {
+    return buildString {
         appendLine(title)
         appendLine("━━━━━━━━━━━━━━")
         appendLine("$totalLabel: ${money(total, code, language)}")
@@ -508,8 +247,39 @@ private fun buildShareSummary(
                 appendLine("• ${d.label} × $qty = ${money(d.cents * qty, code, language)}")
             }
         }
-    }
-    return lines.trimEnd()
+    }.trimEnd()
+}
+
+private fun buildSaleSummary(
+    denoms: List<Denom>,
+    breakdown: Map<Int, Int>,
+    sale: Int,
+    received: Int,
+    change: Int,
+    language: String,
+    code: String
+): String {
+    val title = "Cash Counter · " + tr(language, "Venta y cambio", "Sale & change", "销售与找零", "बिक्री और छुट्टा", "Vente et monnaie", "বিক্রয় ও খুচরা", "Venda e troco", "Venda e troco") + " ($code)"
+    val saleLabel = tr(language, "Total de compra", "Purchase total", "购买总额", "खरीद कुल", "Total achat", "মোট কেনা", "Total da compra", "Total da compra")
+    val recLabel = tr(language, "Dinero recibido", "Money received", "收到金额", "प्राप्त धन", "Montant reçu", "প্রাপ্ত টাকা", "Dinheiro recebido", "Dinheiro recebido")
+    val chgLabel = tr(language, "Cambio entregado", "Change given", "找零金额", "दिया गया छुट्टा", "Monnaie rendue", "দেওয়া খুচরা", "Troco entregue", "Troco entregue")
+
+    return buildString {
+        appendLine(title)
+        appendLine("━━━━━━━━━━━━━━")
+        appendLine("$saleLabel: ${money(sale, code, language)}")
+        appendLine("$recLabel: ${money(received, code, language)}")
+        appendLine("$chgLabel: ${money(change, code, language)}")
+        val activeDenoms = denoms.filter { (breakdown[it.cents] ?: 0) > 0 }
+        if (activeDenoms.isNotEmpty()) {
+            appendLine()
+            appendLine(tr(language, "Desglose entregado:", "Breakdown given:", "交付明细：", "दिया गया विवरण:", "Détail rendu :", "দেওয়া হিসাব:", "Distribuição entregue:", "Distribuição entregue:"))
+            activeDenoms.forEach { d ->
+                val qty = breakdown[d.cents] ?: 0
+                appendLine("• ${d.label} × $qty = ${money(d.cents * qty, code, language)}")
+            }
+        }
+    }.trimEnd()
 }
 
 @Composable
@@ -522,11 +292,13 @@ private fun CountScreen(
     coins: Int,
     language: String,
     code: String,
-    dark: Boolean
+    dark: Boolean,
+    onSaveRecord: (HistoryRecord) -> Unit
 ) {
     val context = LocalContext.current
     var confirmClear by remember { mutableStateOf(false) }
     val shareLabel = tr(language, "Compartir", "Share", "分享", "साझा करें", "Partager", "শেয়ার", "Compartilhar", "Partilhar")
+    val saveLabel = tr(language, "Guardar", "Save", "保存", "सहेजें", "Enregistrer", "সংরক্ষণ", "Salvar", "Guardar")
 
     Column(
         modifier
@@ -534,29 +306,29 @@ private fun CountScreen(
             .background(MaterialTheme.colorScheme.background)
             .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
-        Card(
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primary)
+        ElevatedCard(
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.primary)
         ) {
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
             ) {
                 Text(
                     tr(language, "TOTAL CONTADO", "TOTAL COUNTED", "已计总额", "कुल गिनती", "TOTAL COMPTÉ", "মোট গণনা", "TOTAL CONTADO", "TOTAL CONTADO"),
                     color = MaterialTheme.colorScheme.onPrimary.copy(alpha = .82f),
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.5.sp
+                    letterSpacing = 0.6.sp
                 )
                 Text(
                     money(total, code, language),
                     color = MaterialTheme.colorScheme.onPrimary,
-                    fontSize = 28.sp,
+                    fontSize = 30.sp,
                     fontWeight = FontWeight.Bold
                 )
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(6.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     SummaryItem(tr(language, "Billetes", "Bills", "纸币", "नोट", "Billets", "নোট", "Notas", "Notas"), money(bills, code, language))
                     SummaryItem(tr(language, "Monedas", "Coins", "硬币", "सिक्के", "Pièces", "কয়েন", "Moedas", "Moedas"), money(coins, code, language))
@@ -579,7 +351,33 @@ private fun CountScreen(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 TextButton(
                     onClick = {
-                        val text = buildShareSummary(denoms, counts, total, bills, coins, language, code)
+                        val summary = buildCountSummary(denoms, counts, total, bills, coins, language, code)
+                        val totalItems = denoms.sumOf { counts[it.cents] ?: 0 }
+                        onSaveRecord(
+                            HistoryRecord(
+                                id = System.currentTimeMillis(),
+                                type = "count",
+                                timestamp = nowTimestamp(),
+                                currency = code,
+                                mainAmount = total,
+                                secondaryAmount = bills,
+                                tertiaryAmount = coins,
+                                itemsCount = totalItems,
+                                summaryText = summary
+                            )
+                        )
+                    },
+                    enabled = total > 0,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Icon(Icons.Default.BookmarkAdd, contentDescription = saveLabel, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text(saveLabel, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+                TextButton(
+                    onClick = {
+                        val text = buildCountSummary(denoms, counts, total, bills, coins, language, code)
                         val intent = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
                             putExtra(Intent.EXTRA_SUBJECT, "Cash Counter ($code)")
@@ -592,26 +390,19 @@ private fun CountScreen(
                     modifier = Modifier.height(30.dp)
                 ) {
                     Icon(Icons.Default.Share, contentDescription = shareLabel, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        shareLabel,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Spacer(Modifier.width(3.dp))
+                    Text(shareLabel, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
-                TextButton(
+                IconButton(
                     onClick = { confirmClear = true },
                     enabled = total > 0,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                    modifier = Modifier.height(30.dp)
+                    modifier = Modifier.size(30.dp)
                 ) {
-                    Icon(Icons.Default.DeleteSweep, null, tint = if (total > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f), modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        tr(language, "Borrar todo", "Clear", "全部清除", "सब साफ़ करें", "Tout effacer", "সব মুছুন", "Limpar tudo", "Limpar tudo"),
-                        color = if (total > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
+                    Icon(
+                        Icons.Default.DeleteSweep,
+                        contentDescription = tr(language, "Borrar todo", "Clear", "全部清除", "सब साफ़ करें", "Tout effacer", "সব মুছুন", "Limpar tudo", "Limpar tudo"),
+                        tint = if (total > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
@@ -628,15 +419,17 @@ private fun CountScreen(
             ).forEach { (kind, list) ->
                 Column(Modifier.weight(1f)) {
                     Text(
+                Column(Modifier.weight(1f)) {
+                    Text(
                         if (kind == "bill") tr(language, "BILLETES", "BILLS", "纸币", "नोट", "BILLETS", "নোট", "NOTAS", "NOTAS")
                         else tr(language, "MONEDAS", "COINS", "硬币", "सिक्के", "PIÈCES", "কয়েন", "MOEDAS", "MOEDAS"),
-                        modifier = Modifier.padding(start = 2.dp, bottom = 5.dp),
+                        modifier = Modifier.padding(start = 4.dp, bottom = 5.dp),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary
                     )
                     list.forEach { d ->
-                                              DenominationRow(d, counts[d.cents] ?: 0, language, code, dark) {
+                        DenominationRow(d, counts[d.cents] ?: 0, language, code, dark) {
                             counts[d.cents] = it.coerceIn(0, 99999)
                         }
                     }
@@ -680,37 +473,38 @@ private fun DenominationRow(
 ) {
     val haptic = LocalHapticFeedback.current
     var text by remember(d.cents, count) { mutableStateOf(count.toString()) }
-    val cardBg = if (dark) Color(0xFF101010) else MaterialTheme.colorScheme.surfaceContainer
-    val borderColor = if (dark) Color(0xFF222222) else MaterialTheme.colorScheme.outlineVariant
+    val cardBg = if (dark) Color(0xFF101010) else MaterialTheme.colorScheme.surfaceContainerLow
+    val borderColor = if (dark) Color(0xFF242424) else MaterialTheme.colorScheme.outlineVariant
 
-    Card(
-        shape = RoundedCornerShape(12.dp),
+    OutlinedCard(
+        shape = RoundedCornerShape(18.dp),
         modifier = Modifier
             .fillMaxWidth()
             .padding(bottom = 6.dp),
-        colors = CardDefaults.cardColors(containerColor = cardBg),
+        colors = CardDefaults.outlinedCardColors(containerColor = cardBg),
         border = BorderStroke(1.dp, borderColor)
     ) {
         Column(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 4.dp, vertical = 6.dp),
+                .padding(horizontal = 4.dp, vertical = 7.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(d.label, fontSize = 15.sp, fontWeight = FontWeight.Bold)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
-                modifier = Modifier.padding(vertical = 2.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                modifier = Modifier.padding(vertical = 3.dp)
             ) {
-                IconButton(
+                FilledTonalIconButton(
                     onClick = {
                         val next = (count - 1).coerceAtLeast(0)
                         if (next != count) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onChange(next)
                         text = next.toString()
                     },
-                    modifier = Modifier.size(30.dp)
+                    modifier = Modifier.size(30.dp),
+                    shape = CircleShape
                 ) {
                     Icon(
                         Icons.Default.Remove,
@@ -727,12 +521,13 @@ private fun DenominationRow(
                         }
                     },
                     modifier = Modifier
-                        .width(58.dp)
+                        .width(56.dp)
                         .onFocusChanged {
                             if (it.isFocused && text == "0") text = ""
                             else if (!it.isFocused && text.isBlank()) text = "0"
                         },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
                     textStyle = TextStyle(
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
@@ -740,14 +535,15 @@ private fun DenominationRow(
                     ),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
                 )
-                IconButton(
+                FilledTonalIconButton(
                     onClick = {
                         val next = (count + 1).coerceAtMost(99999)
                         if (next != count) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onChange(next)
                         text = next.toString()
                     },
-                    modifier = Modifier.size(30.dp)
+                    modifier = Modifier.size(30.dp),
+                    shape = CircleShape
                 ) {
                     Icon(
                         Icons.Default.Add,
@@ -773,7 +569,8 @@ private fun ChangeScreen(
     language: String,
     code: String,
     accent: Color,
-    dark: Boolean
+    dark: Boolean,
+    onSaveRecord: (HistoryRecord) -> Unit
 ) {
     var saleText by remember(code) { mutableStateOf("") }
     var receivedText by remember(code) { mutableStateOf("") }
@@ -811,11 +608,12 @@ private fun ChangeScreen(
         Color(android.graphics.Color.HSVToColor(hsv))
     }
 
-    val statusText = when {
-        delta == 0 -> tr(language, "Cambio completo", "Exact change", "金额准确", "सटीक छुट्टा", "Montant exact", "সঠিক খুচরা", "Troco exato", "Troco exato")
-        delta > 0 -> tr(language, "Te falta entregar: ", "Still to give: ", "还需交付：", "अभी देना बाकी: ", "Il reste à rendre : ", "এখনও দিতে হবে: ", "Falta entregar: ", "Falta entregar: ") + money(delta, code, language)
-        else -> tr(language, "Estás entregando de más: ", "You are giving too much: ", "多交付了：", "आप अधिक दे रहे हैं：", "Vous donnez trop : ", "আপনি বেশি দিচ্ছেন: ", "Está a entregar a mais: ", "Está a entregar a mais: ") + money(-delta, code, language)
+    val headerLabel = when {
+        delta == 0 -> tr(language, "CAMBIO COMPLETO", "EXACT CHANGE", "金额准确", "सटीक छुट्टा", "MONTANT EXACT", "সঠিক খুচরা", "TROCO EXATO", "TROCO EXATO")
+        delta > 0 -> tr(language, "TE FALTA POR ENTREGAR", "STILL TO GIVE", "还需交付", "अभी देना बाकी", "RESTE À RENDRE", "এখনও দিতে হবে", "FALTA ENTREGAR", "FALTA ENTREGAR")
+        else -> tr(language, "ESTÁS ENTREGANDO DE MÁS", "GIVING TOO MUCH", "多交付了", "अधिक दे रहे हैं", "VOUS DONNEZ TROP", "বেশি দিচ্ছেন", "ENTREGANDO A MAIS", "A ENTREGAR A MAIS")
     }
+    val mainDisplayCents = if (delta >= 0) delta else -delta
 
     Column(
         modifier
@@ -825,7 +623,7 @@ private fun ChangeScreen(
     ) {
         Text(
             tr(language, "Calculadora de cambio", "Change calculator", "找零计算器", "खुल्ले पैसे कैलकुलेटर", "Calculatrice de monnaie", "খুচরা ক্যালকুলেটর", "Calculadora de troco", "Calculadora de troco"),
-            fontSize = 19.sp,
+            fontSize = 18.sp,
             fontWeight = FontWeight.Bold
         )
         Text(
@@ -845,7 +643,7 @@ private fun ChangeScreen(
                 saleText,
                 code,
                 Modifier.weight(1f)
-            ) { saleText = it }
+                            ) { saleText = it }
             MoneyInput(
                 tr(language, "Dinero recibido", "Money received", "收到金额", "प्राप्त धन", "Montant reçu", "প্রাপ্ত টাকা", "Dinheiro recebido", "Dinheiro recebido"),
                 receivedText,
@@ -854,72 +652,106 @@ private fun ChangeScreen(
             ) { receivedText = it }
         }
 
-        Card(
+        ElevatedCard(
             Modifier
                 .fillMaxWidth()
                 .padding(top = 8.dp),
-            shape = RoundedCornerShape(14.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primary)
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.primary)
         ) {
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                              horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        tr(language, "TE FALTA POR ENTREGAR", "STILL TO GIVE", "还需交付", "अभी देना बाकी", "RESTE À RENDRE", "এখনও দিতে হবে", "FALTA ENTREGAR", "FALTA ENTREGAR"),
-                        color = MaterialTheme.colorScheme.onPrimary.copy(alpha = .82f),
+                        headerLabel,
+                        color = MaterialTheme.colorScheme.onPrimary.copy(alpha = .85f),
                         fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.5.sp
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.6.sp
                     )
                     Text(
-                        money(change, code, language),
-                        color = alertColor,
-                        fontSize = 27.sp,
+                        money(mainDisplayCents, code, language),
+                        modifier = Modifier.offset(x = alertShake.value.dp),
+                        color = if (delta == 0) MaterialTheme.colorScheme.onPrimary else alertColor,
+                        fontSize = 30.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     if (received > 0 && received < sale) {
                         Text(
-                            tr(language, "El dinero recibido no alcanza.", "Insufficient amount received.", "收到的金额不足。", "प्राप्त धन अपर्याप्त है।", "Montant reçu insuffisant।", "প্রাপ্ত টাকা যথেষ্ট নয়।", "O valor recebido é insuficiente.", "O valor recebido é insuficiente."),
+                            tr(language, "El dinero recibido no alcanza.", "Insufficient amount received.", "收到的金额不足。", "प्राप्त धन अपर्याप्त है।", "Montant reçu insuffisant.", "প্রাপ্ত টাকা যথেষ্ট নয়।", "O valor recebido é insuficiente.", "O valor recebido é insuficiente."),
                             color = Color(0xFFFFE0B2),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium
                         )
+                    } else if (change > 0) {
+                        Text(
+                            tr(language, "Cambio total: ", "Total change: ", "总找零：", "कुल छुट्टा: ", "Monnaie totale : ", "মোট খুচরা: ", "Troco total: ", "Troco total: ") + money(change, code, language),
+                            color = MaterialTheme.colorScheme.onPrimary.copy(alpha = .80f),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
                     }
-                    Text(
-                        statusText,
-                        modifier = Modifier
-                            .padding(top = 2.dp)
-                            .offset(x = alertShake.value.dp),
-                        color = if (delta == 0) MaterialTheme.colorScheme.onPrimary else alertColor,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 12.sp
-                    )
                 }
 
                 Column(
                     horizontalAlignment = Alignment.End,
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    FilledTonalIconButton(
-                        onClick = { denoms.forEach { breakdown[it.cents] = 0 } },
-                        modifier = Modifier.size(34.dp),
-                        colors = IconButtonDefaults.filledTonalIconButtonColors(
-                            containerColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.16f),
-                            contentColor = MaterialTheme.colorScheme.onPrimary
-                        )
-                    ) {
-                        Icon(
-                            Icons.Default.DeleteSweep,
-                            contentDescription = tr(language, "Borrar todo el desglose", "Clear entire breakdown", "清除全部明细", "पूरा विवरण मिटाएँ", "Effacer tout le détail", "সব হিসাব মুছুন", "Limpar toda a distribuição", "Limpar toda a distribuição"),
-                            modifier = Modifier.size(18.dp)
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilledTonalIconButton(
+                            onClick = {
+                                val summary = buildSaleSummary(denoms, breakdown, sale, received, change, language, code)
+                                val totalItems = denoms.sumOf { breakdown[it.cents] ?: 0 }
+                                onSaveRecord(
+                                    HistoryRecord(
+                                        id = System.currentTimeMillis(),
+                                        type = "sale",
+                                        timestamp = nowTimestamp(),
+                                        currency = code,
+                                        mainAmount = change,
+                                        secondaryAmount = sale,
+                                        tertiaryAmount = received,
+                                        itemsCount = totalItems,
+                                        summaryText = summary
+                                    )
+                                )
+                            },
+                            enabled = sale > 0 || received > 0,
+                            modifier = Modifier.size(34.dp),
+                            shape = CircleShape,
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.18f),
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            )
+                        ) {
+                            Icon(
+                                Icons.Default.BookmarkAdd,
+                                contentDescription = tr(language, "Guardar venta", "Save sale", "保存销售", "बिक्री सहेजें", "Enregistrer la vente", "বিক্রয় সংরক্ষণ", "Salvar venda", "Guardar venda"),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        FilledTonalIconButton(
+                            onClick = { denoms.forEach { breakdown[it.cents] = 0 } },
+                            modifier = Modifier.size(34.dp),
+                            shape = CircleShape,
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.18f),
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            )
+                        ) {
+                            Icon(
+                                Icons.Default.DeleteSweep,
+                                contentDescription = tr(language, "Borrar todo el desglose", "Clear entire breakdown", "清除全部明细", "पूरा विवरण मिटाएँ", "Effacer tout le détail", "সব হিসাব মুছুন", "Limpar toda a distribuição", "Limpar toda a distribuição"),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
 
                     Surface(
@@ -931,11 +763,11 @@ private fun ChangeScreen(
                                 rem %= d.cents
                             }
                         },
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.16f)
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.18f)
                     ) {
                         Row(
-                            Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
@@ -969,7 +801,7 @@ private fun ChangeScreen(
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 2.dp, bottom = 5.dp)
+                modifier = Modifier.padding(start = 4.dp, bottom = 5.dp)
             )
             Row(
                 Modifier
@@ -985,7 +817,7 @@ private fun ChangeScreen(
                         Text(
                             if (kind == "bill") tr(language, "BILLETES", "BILLS", "纸币", "नोट", "BILLETS", "নোট", "NOTAS", "NOTAS")
                             else tr(language, "MONEDAS", "COINS", "硬币", "सिक्के", "PIÈCES", "কয়েন", "MOEDAS", "MOEDAS"),
-                            modifier = Modifier.padding(start = 2.dp, bottom = 5.dp),
+                            modifier = Modifier.padding(start = 4.dp, bottom = 5.dp),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.primary
@@ -1001,7 +833,6 @@ private fun ChangeScreen(
         }
     }
 }
-
 @Composable
 private fun MoneyInput(
     label: String,
@@ -1022,11 +853,11 @@ private fun MoneyInput(
         label = { Text(label, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         prefix = { Text("$symbol ", fontSize = 13.sp, fontWeight = FontWeight.SemiBold) },
         singleLine = true,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(16.dp),
         keyboardOptions = KeyboardOptions(
             keyboardType = if (allowDecimals) KeyboardType.Decimal else KeyboardType.Number
         ),
-        textStyle = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        textStyle = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.Bold)
     )
 }
 
@@ -1065,6 +896,217 @@ private fun parseMoney(raw: String, code: String): Int {
 }
 
 @Composable
+private fun HistoryScreen(
+    modifier: Modifier,
+    records: List<HistoryRecord>,
+    language: String,
+    onBack: () -> Unit,
+    onDelete: (HistoryRecord) -> Unit,
+    onClearAll: () -> Unit
+) {
+    val context = LocalContext.current
+    var filter by remember { mutableStateOf("all") }
+    var selectedRecord by remember { mutableStateOf<HistoryRecord?>(null) }
+    var confirmClear by remember { mutableStateOf(false) }
+
+    val filtered = remember(records.toList(), filter) {
+        when (filter) {
+            "sale" -> records.filter { it.type == "sale" }
+            "count" -> records.filter { it.type == "count" }
+            else -> records
+        }
+    }
+
+    val shareLabel = tr(language, "Compartir", "Share", "分享", "साझा करें", "Partager", "শেয়ার", "Compartilhar", "Partilhar")
+
+    Column(
+        modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .padding(16.dp)
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                }
+                Text(
+                    tr(language, "Historial", "History", "历史记录", "इतिहास", "Historique", "ইতিহাস", "Histórico", "Histórico"),
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            if (records.isNotEmpty()) {
+                IconButton(onClick = { confirmClear = true }) {
+                    Icon(
+                        Icons.Default.DeleteSweep,
+                        contentDescription = tr(language, "Borrar historial", "Clear history", "清空历史", "इतिहास मिटाएँ", "Effacer l’historique", "ইতিহাস মুছুন", "Limpar histórico", "Limpar histórico"),
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        }
+
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf(
+                "all" to tr(language, "Todos", "All", "全部", "सभी", "Tous", "সব", "Todos", "Todos"),
+                "sale" to tr(language, "Ventas", "Sales", "销售", "बिक्री", "Ventes", "বিক্রয়", "Vendas", "Vendas"),
+                "count" to tr(language, "Conteos", "Counts", "计数", "गिनती", "Comptages", "গণনা", "Contagens", "Contagens")
+            ).forEach { (key, label) ->
+                FilterChip(
+                    selected = filter == key,
+                    onClick = { filter = key },
+                    label = { Text(label, fontWeight = FontWeight.SemiBold) }
+                )
+            }
+        }
+
+        if (filtered.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    tr(language, "No hay operaciones guardadas.", "No saved records yet.", "暂无保存的记录。", "अभी कोई सहेजा गया रिकॉर्ड नहीं है।", "Aucun enregistrement sauvegardé.", "কোনো সংরক্ষিত তথ্য নেই।", "Nenhum registo guardado.", "Nenhum registo guardado."),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 14.sp
+                )
+            }
+        } else {
+            Column(
+                Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                filtered.forEach { rec ->
+                    val isSale = rec.type == "sale"
+                    ElevatedCard(
+                        onClick = { selectedRecord = rec },
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
+                    ) {
+                        Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (isSale) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer
+                                ) {
+                                    Text(
+                                        if (isSale) tr(language, "VENTA", "SALE", "销售", "बिक्री", "VENTE", "বিক্রয়", "VENDA", "VENDA")
+                                        else tr(language, "CONTEO", "COUNT", "计数", "गिनती", "COMPTAGE", "গণনা", "CONTAGEM", "CONTAGEM"),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isSale) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                }
+                                Text(rec.timestamp, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        if (isSale) {
+                                            tr(language, "Cambio: ", "Change: ", "找零：", "छुट्टा: ", "Monnaie : ", "খুচরা: ", "Troco: ", "Troco: ") + money(rec.mainAmount, rec.currency, language)
+                                        } else {
+                                            tr(language, "Total: ", "Total: ", "总额：", "कुल: ", "Total : ", "মোট: ", "Total: ", "Total: ") + money(rec.mainAmount, rec.currency, language)
+                                        },
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    val subLine = if (isSale) {
+                                        tr(language, "Compra", "Sale", "购买", "खरीद", "Achat", "কেনা", "Compra", "Compra") + ": " + money(rec.secondaryAmount, rec.currency, language) + " · " + tr(language, "Recibido", "Received", "收到", "प्राप्त", "Reçu", "প্রাপ্ত", "Recebido", "Recebido") + ": " + money(rec.tertiaryAmount, rec.currency, language)
+                                    } else {
+                                        tr(language, "Billetes", "Bills", "纸币", "नोट", "Billets", "নোট", "Notas", "Notas") + ": " + money(rec.secondaryAmount, rec.currency, language) + " · " + tr(language, "Monedas", "Coins", "硬币", "सिक्के", "Pièces", "কয়েন", "Moedas", "Moedas") + ": " + money(rec.tertiaryAmount, rec.currency, language)
+                                    }
+                                    Text(subLine, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Row {
+                                    IconButton(onClick = {
+                                        val intent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_SUBJECT, "Cash Counter (${rec.currency})")
+                                            putExtra(Intent.EXTRA_TEXT, rec.summaryText)
+                                        }
+                                        context.startActivity(Intent.createChooser(intent, shareLabel))
+                                    }) {
+                                        Icon(Icons.Default.Share, contentDescription = shareLabel, modifier = Modifier.size(20.dp))
+                                    }
+                                    IconButton(onClick = { onDelete(rec) }) {
+                                        Icon(Icons.Default.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    selectedRecord?.let { rec ->
+        AlertDialog(
+            onDismissRequest = { selectedRecord = null },
+            title = { Text(rec.timestamp) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text(rec.summaryText, fontSize = 13.sp)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, "Cash Counter (${rec.currency})")
+                        putExtra(Intent.EXTRA_TEXT, rec.summaryText)
+                    }
+                    context.startActivity(Intent.createChooser(intent, shareLabel))
+                }) {
+                    Text(shareLabel)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { selectedRecord = null }) {
+                    Text(tr(language, "Cerrar", "Close", "关闭", "बंद करें", "Fermer", "বন্ধ", "Fechar", "Fechar"))
+                }
+            }
+        )
+    }
+
+    if (confirmClear) AlertDialog(
+        onDismissRequest = { confirmClear = false },
+        title = { Text(tr(language, "¿Borrar todo el historial?", "Clear all history?", "清空全部历史？", "पूरा इतिहास मिटाएँ?", "Tout effacer ?", "সব ইতিহাস মুছবেন?", "Limpar todo o histórico?", "Limpar todo o histórico?")) },
+        text = { Text(tr(language, "Se eliminarán todas las operaciones guardadas.", "All saved records will be removed.", "所有保存的记录将被删除。", "सभी सहेजे गए रिकॉर्ड हट जाएँगे।", "Tous les enregistrements seront supprimés.", "সব সংরক্ষিত তথ্য মুছে যাবে।", "Todos os registos guardados serão eliminados.", "Todos os registos guardados serão eliminados.")) },
+        confirmButton = {
+            TextButton(onClick = { onClearAll(); confirmClear = false }) {
+                Text(tr(language, "Borrar", "Clear", "清除", "मिटाएँ", "Effacer", "মুছুন", "Limpar", "Limpar"))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { confirmClear = false }) {
+                Text(tr(language, "Cancelar", "Cancel", "取消", "रद्द करें", "Annuler", "বাতিল", "Cancelar", "Cancelar"))
+            }
+        }
+    )
+}
+
+@Composable
 private fun SettingsScreen(
     modifier: Modifier,
     language: String,
@@ -1094,7 +1136,7 @@ private fun SettingsScreen(
         "#176B5B" to tr(language, "Verde", "Green", "绿色", "हरा", "Vert", "সবুজ", "Verde", "Verde"),
         "#1976D2" to tr(language, "Azul", "Blue", "蓝色", "नीला", "Bleu", "নীল", "Azul", "Azul"),
         "#7B1FA2" to tr(language, "Morado", "Purple", "紫色", "बैंगनी", "Violet", "বেগুনি", "Roxo", "Roxo"),
-              "#E65100" to tr(language, "Naranja", "Orange", "橙色", "नारंगी", "Orange", "কমলা", "Laranja", "Laranja"),
+        "#E65100" to tr(language, "Naranja", "Orange", "橙色", "नारंगी", "Orange", "কমলা", "Laranja", "Laranja"),
         "#C62828" to tr(language, "Rojo", "Red", "红色", "लाल", "Rouge", "লাল", "Vermelho", "Vermelho"),
         "#00838F" to tr(language, "Turquesa", "Teal", "青色", "फ़िरोज़ी", "Turquoise", "ফিরোজা", "Turquesa", "Turquesa")
     )
@@ -1122,16 +1164,17 @@ private fun SettingsScreen(
                 fontWeight = FontWeight.Bold
             )
         }
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
+        ElevatedCard(shape = RoundedCornerShape(20.dp), colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
             Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(tr(language, "Moneda", "Currency", "货币", "मुद्रा", "Devise", "মুদ্রা", "Moeda", "Moeda"), fontWeight = FontWeight.Bold)
-                Text("${currencyOptions.firstOrNull { it.code == code }?.name ?: code} ($code)", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                val currentCurrencyName = currencyOptions.firstOrNull { it.code == code }?.let { it.name + " (" + it.code + ")" } ?: code
+                Text(currentCurrencyName, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Button(onClick = onEditCurrency) {
                     Text(tr(language, "Cambiar moneda", "Change currency", "更改货币", "मुद्रा बदलें", "Changer de devise", "মুদ্রা পরিবর্তন", "Alterar moeda", "Alterar moeda"))
                 }
             }
         }
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
+        ElevatedCard(shape = RoundedCornerShape(20.dp), colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
             Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(tr(language, "Idioma", "Language", "语言", "भाषा", "Langue", "ভাষা", "Idioma", "Idioma"), fontWeight = FontWeight.Bold)
                 options.forEach { (id, label) ->
@@ -1145,7 +1188,7 @@ private fun SettingsScreen(
                 }
             }
         }
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
+        ElevatedCard(shape = RoundedCornerShape(20.dp), colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
             Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(tr(language, "Apariencia", "Appearance", "外观", "दिखावट", "Apparence", "চেহারা", "Aparência", "Aparência"), fontWeight = FontWeight.Bold)
                 themeOptions.forEach { (v, label) ->
@@ -1159,7 +1202,7 @@ private fun SettingsScreen(
                 }
             }
         }
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
+        ElevatedCard(shape = RoundedCornerShape(20.dp), colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
             Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(tr(language, "Color secundario", "Accent color", "强调色", "एक्सेंट रंग", "Couleur d’accent", "অ্যাকসেন্ট রং", "Cor de destaque", "Cor de destaque"), fontWeight = FontWeight.Bold)
                 Text(
@@ -1174,7 +1217,7 @@ private fun SettingsScreen(
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Surface(
                                     onClick = { onAccent(hex) },
-                                    shape = RoundedCornerShape(50),
+                                    shape = CircleShape,
                                     color = c,
                                     modifier = Modifier.size(38.dp),
                                     border = if (accentHex == hex) BorderStroke(3.dp, MaterialTheme.colorScheme.onSurface) else null
@@ -1186,7 +1229,7 @@ private fun SettingsScreen(
                 }
             }
         }
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
+        ElevatedCard(shape = RoundedCornerShape(20.dp), colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1203,7 +1246,7 @@ private fun SettingsScreen(
                 Switch(checked = dynamicColor, onCheckedChange = onDynamic)
             }
         }
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
+        ElevatedCard(shape = RoundedCornerShape(20.dp), colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
             Column(Modifier.fillMaxWidth().padding(14.dp)) {
                 Text(tr(language, "Tutorial", "Tutorial", "教程", "ट्यूटोरियल", "Tutoriel", "টিউটোরিয়াল", "Tutorial", "Tutorial"), fontWeight = FontWeight.Bold)
                 Text(
@@ -1239,7 +1282,7 @@ private fun CurrencyDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                            if (firstRun) tr(language, "Configura tu moneda", "Set your currency", "设置货币", "अपनी मुद्रा चुनें", "Configurez votre devise", "আপনার মুদ্রা সেট করুন", "Configure a sua moeda", "Configure a sua moeda")
+                if (firstRun) tr(language, "Configura tu moneda", "Set your currency", "设置货币", "अपनी मुद्रा चुनें", "Configurez votre devise", "আপনার মুদ্রা সেট করুন", "Configure a sua moeda", "Configure a sua moeda")
                 else tr(language, "Seleccionar moneda", "Select currency", "选择货币", "मुद्रा चुनें", "Choisir une devise", "মুদ্রা নির্বাচন", "Selecionar moeda", "Selecionar moeda")
             )
         },
@@ -1289,14 +1332,14 @@ private fun TutorialDialog(language: String, onClose: () -> Unit) {
     val titles = listOf(
         tr(language, "Contar efectivo", "Count cash", "现金计数", "नकद गिनें", "Compter l’argent", "নগদ গণনা", "Contar dinheiro", "Contar dinheiro"),
         tr(language, "Calcular cambio", "Calculate change", "计算找零", "खुल्ले पैसे निकालें", "Calculer la monnaie", "খুচরা হিসাব", "Calcular troco", "Calcular troco"),
-        tr(language, "Cambiar moneda", "Change currency", "更改货币", "मुद्रा बदलें", "Changer de devise", "মুদ্রা পরিবর্তন", "Alterar moeda", "Alterar moeda"),
+        tr(language, "Historial guardado", "Saved history", "保存的历史", "सहेजा गया इतिहास", "Historique enregistré", "সংরক্ষিত ইতিহাস", "Histórico guardado", "Histórico guardado"),
         tr(language, "Personalizar", "Customize", "自定义", "अनुकूलित करें", "Personnaliser", "কাস্টমাইজ", "Personalizar", "Personalizar")
     )
     val details = listOf(
-        tr(language, "En Contar, utiliza + y − o escribe directamente la cantidad de billetes y monedas. El total se actualiza automáticamente.", "In Count, use + and − or type the number of bills and coins. The total updates automatically.", "在计数页面，使用 + 和 − 或直接输入纸币和硬币数量。总额会自动更新。", "गिनती में + और − दबाएँ या नोटों और सिक्कों की संख्या लिखें। कुल अपने आप अपडेट होगा।", "Dans Compter, utilisez + et − ou saisissez directement les quantités. Le total se met à jour automatiquement.", "গণনা পাতায় + ও − ব্যবহার করুন বা নোট ও কয়েনের পরিমাণ লিখুন। মোট স্বয়ংক্রিয়ভাবে বদলাবে।", "Em Contar, use + e − ou escreva a quantidade de notas e moedas. O total é atualizado automaticamente.", "Em Contar, use + e − ou escreva a quantidade de notas e moedas. O total é atualizado automaticamente."),
-        tr(language, "En Cambio, escribe el total de compra y el dinero recibido. Ingresa manualmente los billetes y monedas o pulsa Automático.", "In Change, enter the purchase total and amount received. Enter bills and coins manually or tap Automatic.", "在找零页面输入购买总额和收到的金额。可手动调整明细或使用自动计算。", "बदलाव में खरीद की कुल राशि और प्राप्त धन लिखें। विवरण बदलें या स्वचालित विकल्प चुनें।", "Dans Monnaie, saisissez le total et le montant reçu. Ajustez le détail ou utilisez Automatique.", "খুচরা পাতায় কেনার মোট ও প্রাপ্ত টাকা লিখুন। হিসাব নিজে ঠিক করুন বা স্বয়ংক্রিয় ব্যবহার করুন।", "Em Troco, indique o total da compra e o valor recebido. Ajuste a distribuição ou use Automático.", "Em Troco, indique o total da compra e o valor recebido. Ajuste a distribuição ou use Automático."),
-        tr(language, "En Configuración puedes elegir la moneda. Si hay un conteo activo, la aplicación pedirá confirmación antes de borrarlo.", "In Settings, choose your currency. If a count is active, the app asks before clearing it.", "在设置中选择货币。如果有正在进行的计数，应用会在清除前询问。", "सेटिंग्स में मुद्रा चुनें। सक्रिय गणना होने पर ऐप उसे साफ़ करने से पहले पूछेगा।", "Dans Paramètres, choisissez la devise. Un comptage actif doit être confirmé avant effacement.", "সেটিংসে মুদ্রা বেছে নিন। গণনা চললে মুছার আগে নিশ্চিত করতে বলা হবে।", "Nas definições, escolha a moeda. Se houver uma contagem ativa, a aplicação pedirá confirmação antes de a apagar.", "Nas definições, escolha a moeda. Se houver uma contagem ativa, a aplicação pedirá confirmação antes de a apagar."),
-        tr(language, "En Configuración también puedes cambiar idioma, tema claro u oscuro, color secundario y volver a ver este tutorial.", "Settings also lets you change language, light or dark theme, accent color, and replay this tutorial.", "设置还可更改语言、明暗主题、强调色并重新查看教程。", "सेटिंग्स में भाषा, हल्का या गहरा थीम, एक्सेंट रंग बदलें और ट्यूटोरियल फिर देखें।", "Les paramètres permettent aussi de changer la langue, le thème, la couleur d’accent et de revoir ce tutoriel.", "সেটিংসে ভাষা, হালকা বা গাঢ় থিম, অ্যাকসেন্ট রং বদলান এবং টিউটোরিয়াল আবার দেখুন।", "Nas definições, também pode alterar o idioma, o tema, a cor de destaque e rever este tutorial.", "Nas definições, também pode alterar o idioma, o tema, a cor de destaque e rever este tutorial.")
+        tr(language, "En Contar, utiliza + y − o escribe la cantidad de billetes y monedas. Puedes guardar o compartir el conteo al instante.", "In Count, use + and − or type the number of bills and coins. You can save or share the count anytime.", "在计数页面，使用 + 和 − 或直接输入纸币和硬币数量。可随时保存或分享。", "गिनती में + और − दबाएँ या नोटों और सिक्कों की संख्या लिखें। आप गिनती सहेज या साझा कर सकते हैं।", "Dans Compter, utilisez + et − ou saisissez les quantités. Enregistrez ou partagez à tout moment.", "গণনা পাতায় + ও − ব্যবহার করুন বা পরিমাণ লিখুন। যেকোনো সময় সংরক্ষণ বা শেয়ার করুন।", "Em Contar, use + e − ou escreva a quantidade de notas e moedas. Pode guardar ou partilhar a contagem.", "Em Contar, use + e − ou escreva a quantidade de notas e moedas. Pode guardar ou partilhar a contagem."),
+        tr(language, "En Cambio, el monto principal muestra cuánto falta entregar en vivo conforme eliges los billetes y monedas o pulsas Automático.", "In Change, the main display shows how much is left to give in real time as you pick bills and coins or tap Automatic.", "在找零页面，主屏幕会实时显示还需交付的金额，支持手动选择或自动计算。", "बदलाव में मुख्य स्क्रीन पर लाइव दिखता है कि कितना छुट्टा देना बाकी है।", "Dans Monnaie, l’écran principal affiche en direct ce qu’il reste à rendre.", "খুচরা পাতায় প্রধান স্ক্রিনে সরাসরি দেখা যায় আর কত খুচরা দিতে হবে।", "Em Troco, o visor principal mostra em tempo real quanto falta entregar.", "Em Troco, o visor principal mostra em tempo real quanto falta entregar."),
+        tr(language, "Pulsa Guardar en Contar o Cambio para revisar o compartir tus ventas y conteos desde el ícono de Historial arriba.", "Tap Save in Count or Change to review or share your sales and counts from the History icon at the top.", "在计数或找零中点击保存，即可从顶部历史图标查看或分享记录。", "गिनती या बदलाव में सहेजें दबाएँ और ऊपर इतिहास आइकन से अपनी बिक्री और गिनती देखें।", "Appuyez sur Enregistrer pour retrouver ou partager vos ventes et comptages dans l’Historique.", "সংরক্ষণ চাপুন এবং উপরের ইতিহাস আইকন থেকে আপনার বিক্রয় ও গণনা দেখুন বা শেয়ার করুন।", "Toque em Guardar para rever ou partilhar as suas vendas e contagens no ícone de Histórico.", "Toque em Guardar para rever ou partilhar as suas vendas e contagens no ícone de Histórico."),
+        tr(language, "En Configuración puedes cambiar moneda, idioma, tema claro u oscuro AMOLED y el color secundario.", "In Settings, change currency, language, light or AMOLED dark theme, and accent color.", "在设置中可更改货币、语言、浅色或 AMOLED 深色主题以及强调色。", "सेटिंग्स में मुद्रा, भाषा, हल्का या AMOLED डार्क थीम और एक्सेंट रंग बदलें।", "Dans Paramètres, changez la devise, la langue, le thème clair ou sombre AMOLED et la couleur d’accent.", "সেটিংসে মুদ্রা, ভাষা, হালকা বা ডার্ক AMOLED থিম ও অ্যাকসেন্ট রং বদলান।", "Nas definições, altere a moeda, o idioma, o tema claro ou escuro AMOLED e a cor de destaque.", "Nas definições, altere a moeda, o idioma, o tema claro ou escuro AMOLED e a cor de destaque.")
     )
     val stepTitle = (step + 1).toString() + "/4 · " + titles[step]
     AlertDialog(
